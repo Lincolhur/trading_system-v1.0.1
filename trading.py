@@ -4,19 +4,28 @@ import csv
 import json
 from dataclasses import dataclass
 from datetime import date
-from decimal import Decimal, InvalidOperation
+from decimal import Context, Decimal, DecimalException, InvalidOperation, localcontext
 from pathlib import Path
-from statistics import mean
 
 D = Decimal
 CENT = D("0.01")
 
 
-def price(value):
-    amount = D(value)
-    if not amount.is_finite() or not 0 < amount <= 10**9 or amount != amount.quantize(CENT):
-        raise ValueError("expected positive prices in cents up to 1 billion")
-    return amount
+def price(value, *, allow_zero=False):
+    if isinstance(value, bool) or not isinstance(value, (str, int, Decimal)):
+        raise ValueError("use an integer, decimal string or Decimal for money")
+    try:
+        amount = D(value)
+    except InvalidOperation as error:
+        raise ValueError("invalid decimal amount") from error
+    if allow_zero and amount.is_zero():
+        return D(0)
+    if not amount.is_finite() or not 0 < amount <= 10**9:
+        raise ValueError("expected a positive amount up to 1 billion")
+    cents = amount.quantize(CENT, context=Context(prec=16))
+    if amount != cents:
+        raise ValueError("amount must be a multiple of 0.01")
+    return cents
 
 
 @dataclass(frozen=True)
@@ -24,6 +33,12 @@ class Bar:
     day: date
     opening: Decimal
     close: Decimal
+
+    def __post_init__(self):
+        if type(self.day) is not date:
+            raise ValueError("expected a calendar date")
+        object.__setattr__(self, "opening", price(self.opening))
+        object.__setattr__(self, "close", price(self.close))
 
 
 def read_bars(path):
@@ -35,7 +50,7 @@ def read_bars(path):
         for row in reader:
             try:
                 day, opening, close = row
-                bar = Bar(date.fromisoformat(day), price(opening), price(close))
+                bar = Bar(date.fromisoformat(day), D(opening), D(close))
                 if bars and bar.day <= bars[-1].day:
                     raise ValueError("dates must increase strictly")
             except (ValueError, InvalidOperation) as error:
@@ -47,23 +62,38 @@ def read_bars(path):
 def simulate(bars, *, cash=D("10000"), fast=3, slow=5, allocation=25,
              fee=D("1"), slippage=5, max_loss=10):
     """Signals at the close become orders at the next available open."""
+    if any(type(v) is not int for v in (fast, slow, allocation, slippage, max_loss)):
+        raise ValueError("windows, percentages and basis points must be integers")
     if not 0 < fast < slow < len(bars):
         raise ValueError("require 0 < fast < slow < number of rows")
     if not 1 <= allocation <= 100 or not 1 <= max_loss <= 100:
         raise ValueError("allocation and max-loss must be 1..100 percent")
     if not 0 <= slippage < 10000:
         raise ValueError("slippage must be 0..9999 basis points")
-    cash = price(cash)
-    fee = D(fee)
-    if fee != 0:
-        fee = price(fee)
+    for i, bar in enumerate(bars):
+        if not isinstance(bar, Bar):
+            raise ValueError("expected a sequence of Bar objects")
+        if i and bar.day <= bars[i - 1].day:
+            raise ValueError("dates must increase strictly")
+
+    # Isolate accounting from the caller's decimal precision and rounding mode.
+    with localcontext(Context(prec=50)):
+        try:
+            return _simulate(bars, price(cash), fast, slow, allocation,
+                             price(fee, allow_zero=True), slippage, max_loss)
+        except DecimalException as error:
+            raise ValueError("simulation exceeds supported numeric limits") from error
+
+
+def _simulate(bars, cash, fast, slow, allocation, fee, slippage, max_loss):
     initial = peak = cash
     worst = D(0)
     spread = D(slippage) / 10000
     shares = 0
     target = halted = False
-    fills, curve, closes = [], [], []
-    for bar in bars:
+    fills, curve = [], []
+    fast_sum = slow_sum = D(0)
+    for i, bar in enumerate(bars):
         if target and not shares:
             fill = bar.opening * (1 + spread)
             budget = cash * allocation / 100
@@ -83,10 +113,17 @@ def simulate(bars, *, cash=D("10000"), fast=3, slow=5, allocation=25,
         peak = max(peak, equity)
         drawdown = 100 * (peak - equity) / peak
         worst = max(worst, drawdown)
-        halted = halted or drawdown >= max_loss
-        closes.append(bar.close)
-        if len(closes) >= slow:
-            target = not halted and mean(closes[-fast:]) > mean(closes[-slow:])
+        halted = halted or 100 * (peak - equity) >= max_loss * peak
+
+        # Cross-multiply the rolling sums to avoid rounding at a crossover.
+        fast_sum += bar.close
+        slow_sum += bar.close
+        if i >= fast:
+            fast_sum -= bars[i - fast].close
+        if i >= slow:
+            slow_sum -= bars[i - slow].close
+        if i + 1 >= slow:
+            target = not halted and fast_sum * slow > slow_sum * fast
         curve.append(dict(date=bar.day, cash=cash, shares=shares, equity=equity,
                           drawdown_pct=round(drawdown, 4), halted=halted))
 

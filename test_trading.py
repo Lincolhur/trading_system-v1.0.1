@@ -3,7 +3,9 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from datetime import date
+from datetime import date, timedelta
+from decimal import localcontext
+from random import Random
 from pathlib import Path
 
 from trading import Bar, D, read_bars, simulate
@@ -66,6 +68,57 @@ class SimulationTests(unittest.TestCase):
                 path.write_text("date,open,close\n2025-01-02,1,2\n" + row)
                 with self.subTest(row=row), self.assertRaises(ValueError):
                     read_bars(path)
+
+    def test_direct_bars_reject_invalid_prices(self):
+        for opening, close in [(0, 1), (1, -1), (1, "NaN"), ("1.001", 1)]:
+            with self.subTest(opening=opening, close=close), self.assertRaises(ValueError):
+                run_series(UP[:2] + [(opening, close)])
+
+    def test_direct_bars_require_chronological_dates(self):
+        bars = [Bar(date(2025, 1, day), D(9), D(10)) for day in range(1, 4)]
+        for series in [bars[::-1], bars[:2] + bars[1:2]]:
+            with self.assertRaises(ValueError):
+                simulate(series, fast=1, slow=2)
+
+    def test_configuration_rejects_non_integer_settings(self):
+        for options in [dict(fast=True), dict(slow=2.0), dict(allocation=50.5),
+                        dict(slippage=0.5), dict(max_loss=True), dict(fee="oops")]:
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                run_series(UP, **options)
+
+    def test_final_drawdown_defers_exit(self):
+        report = run_series(UP[:2] + [(20, 18)], max_loss=10)
+        self.assertTrue(report["halted"])
+        self.assertEqual(report["next_target"], "flat")
+        self.assertEqual(report["shares"], 5)
+        self.assertEqual(report["final_equity"], 90)
+        self.assertEqual(len(report["fills"]), 1)
+
+    def test_tied_means_exit_only_on_following_open(self):
+        report = run_series(UP + [(13, 13), (11, 12)])
+        self.assertEqual([f["price"] for f in report["fills"]], [12, 11])
+        self.assertEqual(report["cash"], 92)
+
+    def test_caller_precision_cannot_change_results(self):
+        expected = run_series(UP, slippage=17)
+        with localcontext(prec=5):
+            self.assertEqual(run_series(UP, slippage=17), expected)
+
+    def test_rolling_signals_match_full_windows(self):
+        rng = Random(73)
+        closes = [rng.randrange(95, 106) for _ in range(300)]
+        bars = [Bar(date(2025, 1, 1) + timedelta(days=i), D(100), D(c))
+                for i, c in enumerate(closes)]
+        for fast, slow in [(1, 2), (3, 5), (9, 10), (12, 60)]:
+            report = simulate(bars, fast=fast, slow=slow, fee=0, slippage=0,
+                              max_loss=100)
+            # Constant opens and zero costs keep every entry affordable.
+            expected = [False] * slow
+            for end in range(slow, len(bars)):
+                short = sum(closes[end-fast:end]) / fast
+                long = sum(closes[end-slow:end]) / slow
+                expected.append(short > long)
+            self.assertEqual([bool(row["shares"]) for row in report["curve"]], expected)
 
     def test_example_cli(self):
         output = subprocess.check_output([sys.executable, "trading.py", "example.csv"])

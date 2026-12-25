@@ -17,6 +17,14 @@ Input is UTF-8 CSV with exactly `date,open,close`. Use strictly increasing ISO d
 and positive prices with at most two decimal places. Supply consistent data for one instrument.
 Missing sessions are skipped. Use more rows than the slow window.
 
+## Python input requirements
+
+Pass a date-ordered sequence of `Bar` objects to `simulate`. Use `datetime.date`
+for each day. Supply money as integers, decimal strings or `Decimal` values in
+increments of 0.01 up to 1 billion. Prices and initial cash must be positive.
+Fees may be zero. Use whole numbers for windows, percentages (1–100) and
+slippage (0–9999 basis points). Invalid inputs raise `ValueError`.
+
 ## Simulation rules
 
 * After each close, target a long position when the trailing fast mean (3 bars)
