@@ -120,9 +120,90 @@ class SimulationTests(unittest.TestCase):
                 expected.append(short > long)
             self.assertEqual([bool(row["shares"]) for row in report["curve"]], expected)
 
+    def test_exit_fee_reserved_across_price_gap(self):
+        report = run_series(UP[:2] + [(10, 9), ("0.01", 1)], fee=10)
+        self.assertEqual(report["fills"][0]["quantity"], 8)
+        self.assertEqual(report["cash"], D("0.08"))
+        self.assertEqual(report["max_drawdown_pct"], D("99.92"))
+        self.assertTrue(all(row["cash"] >= 0 for row in report["curve"]))
+
+    def test_skip_then_retry_when_affordable(self):
+        report = run_series(UP + [(10, 14)], cash=30, fee=10)
+        self.assertEqual(report["skipped_entries"], [date(2025, 1, 3)])
+        self.assertEqual(report["shares"], 1)
+        self.assertEqual(report["cash"], 10)
+        self.assertEqual(report["accounting"]["fees_paid"], 10)
+
+    def test_no_trade_when_fees_exceed_cash(self):
+        report = run_series(UP, fee=60)
+        self.assertEqual(report["cash"], 100)
+        self.assertEqual(report["accounting"]["net_pnl"], 0)
+        self.assertEqual(report["accounting"]["fees_paid"], 0)
+        self.assertEqual(report["accounting"]["closed_trades"], [])
+
+    def test_malformed_monetary_strings(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "bad.csv"
+            path.write_text("date,open,close\n2025-01-01,1__0,10\n")
+            with self.assertRaisesRegex(ValueError, "line 2"):
+                read_bars(path)
+        for options in [dict(cash="_100"), dict(fee="1_")]:
+            with self.assertRaises(ValueError):
+                run_series(UP, **options)
+
+    def test_round_trip_costs_are_counted_once(self):
+        report = run_series(UP[:2] + [(10, 9), (10, 10)], fee=1, slippage=100)
+        a = report["accounting"]
+        self.assertEqual(a["fees_paid"], 2)
+        self.assertEqual(a["slippage_cost"], D("1.80"))
+        self.assertEqual(a["realized_pnl"], D("-3.80"))
+        self.assertEqual(a["unrealized_pnl"], 0)
+        self.assertEqual(a["closed_trades"][0]["exit_reason"], "signal")
+        self.assertEqual(a["closed_trades"][0]["net_pnl"], a["net_pnl"])
+
+    def test_halt_and_exit_on_separate_days(self):
+        bars = UP[:2] + [(20, 18)]
+        pending = run_series(bars, max_loss=10)
+        self.assertEqual(pending["halt_date"], date(2025, 1, 3))
+        self.assertEqual(pending["accounting"]["unrealized_pnl"], -10)
+        self.assertFalse(pending["accounting"]["closed_trades"])
+        report = run_series(bars + [(17, 20)], max_loss=10)
+        trade = report["accounting"]["closed_trades"][0]
+        self.assertEqual(trade["exit_date"], date(2025, 1, 4))
+        self.assertEqual(trade["exit_reason"], "drawdown")
+        self.assertEqual(trade["net_pnl"], -15)
+
+    def test_reconcile_multiple_trades_and_open_position(self):
+        rng = Random(19)
+        bars = [Bar(date(2025, 1, 1) + timedelta(days=i), rng.randrange(80, 120),
+                    rng.randrange(80, 120)) for i in range(250)]
+        for allocation in (25, 100):
+            r = simulate(bars, fee="1.25", slippage=17, allocation=allocation,
+                         max_loss=100)
+            a = r["accounting"]
+            self.assertGreater(len(a["closed_trades"]), 2)
+            self.assertEqual(sum(t["net_pnl"] for t in a["closed_trades"]),
+                             a["realized_pnl"])
+            self.assertEqual(a["realized_pnl"] + a["unrealized_pnl"],
+                             r["final_equity"] - r["initial_cash"])
+            self.assertEqual(r["settings"]["allocation"], allocation)
+            opens = {bar.day: bar.opening for bar in bars}
+            gross = r["shares"] * bars[-1].close - sum(
+                fill["quantity"] * opens[fill["date"]] for fill in r["fills"])
+            self.assertEqual(gross - a["fees_paid"] - a["slippage_cost"],
+                             a["net_pnl"])
+
+    def test_open_position_includes_only_incurred_costs(self):
+        a = run_series(UP, fee=1, slippage=100)["accounting"]
+        self.assertEqual(a["unrealized_pnl"], 8 * (13 - D("12.12")) - 1)
+        self.assertEqual(a["realized_pnl"], 0)
+        self.assertEqual(a["fees_paid"], 1)
+        self.assertEqual(a["slippage_cost"], D("0.96"))
+
     def test_example_cli(self):
         output = subprocess.check_output([sys.executable, "trading.py", "example.csv"])
         report = json.loads(output)
         self.assertEqual(len(report["fills"]), 2)
         self.assertEqual(report["shares"], 0)
         self.assertEqual(D(report["cash"]), D("9811.677"))
+        self.assertEqual(D(report["accounting"]["net_pnl"]), D("-188.323"))

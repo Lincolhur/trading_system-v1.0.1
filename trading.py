@@ -14,6 +14,8 @@ CENT = D("0.01")
 def price(value, *, allow_zero=False):
     if isinstance(value, bool) or not isinstance(value, (str, int, Decimal)):
         raise ValueError("use an integer, decimal string or Decimal for money")
+    if isinstance(value, str) and "_" in value:
+        raise ValueError("underscores are not allowed in monetary values")
     try:
         amount = D(value)
     except InvalidOperation as error:
@@ -50,10 +52,10 @@ def read_bars(path):
         for row in reader:
             try:
                 day, opening, close = row
-                bar = Bar(date.fromisoformat(day), D(opening), D(close))
+                bar = Bar(date.fromisoformat(day), opening, close)
                 if bars and bar.day <= bars[-1].day:
                     raise ValueError("dates must increase strictly")
-            except (ValueError, InvalidOperation) as error:
+            except ValueError as error:
                 raise ValueError(f"invalid CSV line {reader.line_num}: {error}") from error
             bars.append(bar)
     return bars
@@ -91,13 +93,19 @@ def _simulate(bars, cash, fast, slow, allocation, fee, slippage, max_loss):
     spread = D(slippage) / 10000
     shares = 0
     target = halted = False
-    fills, curve = [], []
+    fills, curve, skipped_entries = [], [], []
+    halt_date = None
+    slippage_cost = D(0)
     fast_sum = slow_sum = D(0)
     for i, bar in enumerate(bars):
         if target and not shares:
             fill = bar.opening * (1 + spread)
-            budget = cash * allocation / 100
-            quantity = max(0, int((budget - fee) // fill))
+            # The allocation covers the entry fee. Keep the exit fee liquid
+            # even if the next opening price falls to nearly zero.
+            budget = min(cash * allocation / 100, cash - fee)
+            quantity = int(max(D(0), budget - fee) // fill)
+            if not quantity:
+                skipped_entries.append(bar.day)
         elif not target and shares:
             fill = bar.opening * (1 - spread)
             quantity = -shares
@@ -107,13 +115,16 @@ def _simulate(bars, cash, fast, slow, allocation, fee, slippage, max_loss):
         if quantity:
             cash -= quantity * fill + fee
             shares += quantity
+            slippage_cost += abs(quantity) * abs(fill - bar.opening)
             fills.append(dict(date=bar.day, quantity=quantity, price=fill, fee=fee))
 
         equity = cash + shares * bar.close
         peak = max(peak, equity)
         drawdown = 100 * (peak - equity) / peak
         worst = max(worst, drawdown)
-        halted = halted or 100 * (peak - equity) >= max_loss * peak
+        if not halted and 100 * (peak - equity) >= max_loss * peak:
+            halted = True
+            halt_date = bar.day
 
         # Cross-multiply the rolling sums to avoid rounding at a crossover.
         fast_sum += bar.close
@@ -127,10 +138,40 @@ def _simulate(bars, cash, fast, slow, allocation, fee, slippage, max_loss):
         curve.append(dict(date=bar.day, cash=cash, shares=shares, equity=equity,
                           drawdown_pct=round(drawdown, 4), halted=halted))
 
+    accounting = trade_summary(fills, bar.close, halt_date, slippage_cost)
     return dict(initial_cash=initial, final_equity=equity, cash=cash, shares=shares,
                 return_pct=round(100 * (equity - initial) / initial, 4),
                 max_drawdown_pct=round(worst, 4), halted=halted,
+                halt_date=halt_date, skipped_entries=skipped_entries,
+                accounting=accounting,
+                settings=dict(fast=fast, slow=slow, allocation=allocation,
+                              fee=fee, slippage=slippage, max_loss=max_loss),
                 next_target="long" if target else "flat", fills=fills, curve=curve)
+
+
+def trade_summary(fills, last_close, halt_date, slippage_cost):
+    """Pair alternating full entries and exits. Slippage is in fill prices."""
+    trades = []
+    realized = unrealized = D(0)
+    for i in range(0, len(fills), 2):
+        entry = fills[i]
+        units = entry["quantity"]
+        cost = units * entry["price"] + entry["fee"]
+        if i + 1 == len(fills):
+            unrealized = units * last_close - cost
+            break
+        exit_fill = fills[i + 1]
+        pnl = units * exit_fill["price"] - exit_fill["fee"] - cost
+        realized += pnl
+        risk_exit = halt_date is not None and halt_date < exit_fill["date"]
+        trades.append(dict(entry_date=entry["date"], exit_date=exit_fill["date"],
+                           quantity=units, net_pnl=pnl,
+                           exit_reason="drawdown" if risk_exit else "signal"))
+
+    return dict(closed_trades=trades, realized_pnl=realized,
+                unrealized_pnl=unrealized, net_pnl=realized + unrealized,
+                fees_paid=sum((fill["fee"] for fill in fills), D(0)),
+                slippage_cost=slippage_cost)
 
 
 def main():
